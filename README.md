@@ -4,6 +4,8 @@ ScanHead turns a network-connected Uniden scanner into a **browser-based remote 
 
 Unlike a scanner audio streamer, ScanHead implements a full remote head: the browser mirrors the scanner’s display and provides its physical controls, favorites, quick keys, and menu navigation.
 
+![ScanHead UI on a BCD536HP: live display, keypad, and control bar](docs/scanhead-ui.png)
+
 Audio and control are separate paths:
 
 - Scanner → RTSP audio → ScanHead (MediaMTX) → WebRTC → browser
