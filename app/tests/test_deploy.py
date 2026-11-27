@@ -57,6 +57,8 @@ def test_compose_yaml_builds_locally_with_host_network():
     assert ":8554" in mtx
     assert "rtspTransports: [tcp]" in mtx
     assert "hlsVariant: mpegts" in mtx
+    assert "readTimeout: 30s" in mtx
+    assert "writeTimeout: 30s" in mtx
 
 
 def test_mediamtx_gates_and_compresses_before_scanner_path():
@@ -94,15 +96,14 @@ def test_mediamtx_gates_and_compresses_before_scanner_path():
 def test_portainer_stack_pulls_published_image():
     text = (ROOT / "portainer-stack.yml").read_text(encoding="utf-8")
     env = (ROOT / "portainer-stack.env.example").read_text(encoding="utf-8")
-    # Host networking hides mappings in Portainer/docker ps. Uniden rejects
-    # interleaved TCP, so MediaMTX still pulls over UDP on the published ports.
-    assert "network_mode: host" not in text
+    # MediaMTX is host-networked so Uniden's dynamic RTP ports reach it.
+    # The app keeps a published port. Uniden rejects interleaved TCP.
+    assert text.count("network_mode: host") == 1
     assert "${APP_PORT:-8080}:8080" in text
-    assert '"8554:8554"' in text
-    assert '"8888:8888"' in text
-    assert '"8889:8889"' in text
-    assert '"8189:8189/udp"' in text
-    assert '"8189:8189/tcp"' not in text
+    assert "8554:8554" not in text
+    assert "8189:8189/udp" not in text
+    assert "MTX_READTIMEOUT: 30s" in text
+    assert "MTX_WRITETIMEOUT: 30s" in text
     assert "RTSPTRANSPORT: tcp" not in text
     assert "RTSPTRANSPORT: udp" in text
     assert "MTX_RTSPTRANSPORTS: tcp" in text

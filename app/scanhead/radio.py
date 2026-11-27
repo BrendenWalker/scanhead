@@ -61,7 +61,12 @@ class Radio:
         self._listeners: set[asyncio.Queue] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._last_psi = 0.0
+        self._last_rx = 0.0
+        self._psi_sent_at = 0.0
         self._psi_retry_at = 0.0
+        self._psi_backoff = 3.0
+        self._psi_refresh_s = 90.0
+        self._need_drain = False
         self._watchdog: asyncio.Task | None = None
         self.last_error: str | None = None
         self._error_at = 0.0
@@ -176,12 +181,12 @@ class Radio:
             raise RadioError(self.last_error)
 
     def _on_datagram(self, data: bytes, addr) -> None:  # noqa: ANN001
+        self._last_rx = time.monotonic()
         try:
             frame = split_frame(data)
         except Exception:
             log.exception("bad datagram from %s", addr)
             return
-        self._clear_error()
         pending = self._pending
         if frame.cmd == "PSI" and frame.is_xml:
             self._accept_psi(frame)
@@ -218,6 +223,7 @@ class Radio:
             status["source"] = "PSI"
             protocol.attach_target(status)
             self._last_psi = time.monotonic()
+            self._clear_error()
             self._broadcast(status)
         except Exception:
             log.exception("PSI parse failed")
@@ -234,6 +240,7 @@ class Radio:
             expect_xml = name in {"GSI", "GLT", "MSI", "AST"}
         wait = timeout if timeout is not None else self.timeout_s
         async with self._lock:
+            await self._wait_until_quiet()
             if fail_fast:
                 self._raise_if_recent_error()
             if self._transport is None:
@@ -251,9 +258,45 @@ class Radio:
             except TimeoutError as exc:
                 err = RadioError(f"timeout waiting for {name}")
                 self._set_error(str(err))
+                # The scanner is still emitting the previous reply. Another
+                # command here locks its network task until power cycle.
+                self._need_drain = True
                 raise err from exc
             finally:
                 self._pending = None
+
+    async def _wait_until_quiet(self) -> None:
+        """After a timeout, wait until the scanner stops sending before the next command.
+
+        ponytail: gives up after 5s. A radio that keeps streaming longer than that
+        can still be interrupted; raise the cap if a long GLT still wedges it.
+        """
+        if not self._need_drain:
+            return
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            idle = 999.0 if not self._last_rx else time.monotonic() - self._last_rx
+            if idle >= 0.35:
+                break
+            await asyncio.sleep(0.05)
+        self._need_drain = False
+
+    def _should_renew_psi(self, now: float | None = None) -> bool:
+        """True when a PSI refresh is safe.
+
+        Uniden stops an active push after about two minutes, so a live stream
+        is renewed on a slow cadence. A stale stream backs off. Packets closer
+        than 150ms apart are one XML burst; sending into that burst wedges the radio.
+        """
+        now = time.monotonic() if now is None else now
+        if self._last_rx and (now - self._last_rx) < 0.15:
+            return False
+        if now < self._psi_retry_at:
+            return False
+        age = None if not self._last_psi else now - self._last_psi
+        if age is not None and age < 2.0:
+            return (now - self._psi_sent_at) >= self._psi_refresh_s
+        return True
 
     async def identify(self) -> dict:
         mdl = await self.command("MDL")
@@ -266,6 +309,10 @@ class Radio:
         if interval_ms is not None:
             self.psi_interval_ms = interval_ms
         await self.command(f"PSI,{self.psi_interval_ms}", expect_xml=False)
+        now = time.monotonic()
+        self._psi_sent_at = now
+        self._psi_backoff = 3.0
+        self._psi_retry_at = now + self._psi_backoff
         self._ensure_watchdog()
 
     async def psi_stop(self) -> None:
@@ -292,14 +339,14 @@ class Radio:
             await asyncio.sleep(1.0)
             if self._transport is None:
                 return
-            age = self.psi_age_s()
             now = time.monotonic()
-            if age is not None and age < 2.0:
+            if not self._should_renew_psi(now):
                 continue
-            if now < self._psi_retry_at:
-                continue
-            self._psi_retry_at = now + 3.0
-            log.info("PSI stale (%s), re-subscribing", "never" if age is None else f"{age:.1f}s")
+            age = self.psi_age_s()
+            if age is None or age >= 2.0:
+                log.info("PSI stale (%s), re-subscribing", "never" if age is None else f"{age:.1f}s")
+            else:
+                log.debug("PSI keepalive")
             try:
                 if not self.model:
                     mdl = await self.command("MDL", timeout=2.0, fail_fast=False)
@@ -310,13 +357,19 @@ class Radio:
                 await self.command(
                     f"PSI,{self.psi_interval_ms}", expect_xml=False, timeout=2.0, fail_fast=False
                 )
+                sent = time.monotonic()
+                self._psi_sent_at = sent
+                self._psi_backoff = 3.0
+                self._psi_retry_at = sent + self._psi_backoff
             except RadioError as exc:
+                self._psi_retry_at = time.monotonic() + self._psi_backoff
+                self._psi_backoff = min(self._psi_backoff * 2, 30.0)
                 log.warning("PSI re-subscribe failed: %s", exc)
 
     async def snapshot(self, force: bool = False) -> dict:
-        age = self.psi_age_s()
-        stale = force or not self.status or age is None or age > 1.5
-        if not stale:
+        # A quiet PSI is the watchdog's job. GSI here is a second full XML
+        # dump, and the UI calls this whenever the websocket is idle.
+        if not force and self.status:
             return self.status
         if not self.status:
             self._raise_if_recent_error()

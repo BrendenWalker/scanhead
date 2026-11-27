@@ -1,4 +1,5 @@
 import asyncio
+import time
 
 import pytest
 
@@ -289,6 +290,108 @@ def test_radio_close_goodbye_logs_no_reply(caplog):
 
 def test_radio_close_preempts_in_flight_command(caplog):
     asyncio.run(_close_preempts_in_flight_command(caplog))
+
+
+def test_psi_renew_waits_out_a_burst_and_a_live_stream():
+    radio = Radio("127.0.0.1", 9)
+    now = 1000.0
+    radio._last_rx = now - 0.05
+    radio._last_psi = now - 10
+    assert radio._should_renew_psi(now) is False
+
+    radio._last_rx = now - 1.0
+    radio._psi_retry_at = now + 10
+    assert radio._should_renew_psi(now) is False
+
+    radio._psi_retry_at = 0
+    radio._last_psi = now - 0.2
+    radio._psi_sent_at = now - 10
+    assert radio._should_renew_psi(now) is False
+
+    radio._psi_sent_at = now - 100
+    assert radio._should_renew_psi(now) is True
+
+    radio._last_psi = 0
+    radio._psi_sent_at = now
+    assert radio._should_renew_psi(now) is True
+
+
+def test_command_waits_out_late_datagrams_after_timeout():
+    async def _run():
+        loop = asyncio.get_running_loop()
+
+        class LateBurst(asyncio.DatagramProtocol):
+            def __init__(self):
+                self.transport = None
+                self.pong_at = 0.0
+                self.last_burst_at = 0.0
+
+            def connection_made(self, transport):
+                self.transport = transport
+
+            def datagram_received(self, data, addr):
+                cmd = data.decode("ascii").strip().rstrip("\r")
+                if cmd == "MDL":
+                    self.transport.sendto(b"MDL,BCD536HP\r", addr)
+                elif cmd == "VER":
+                    self.transport.sendto(b"VER,Version 1.28.14\r", addr)
+                elif cmd == "PING":
+                    def burst(i, n=4):
+                        self.transport.sendto(b"PSI,OK\r", addr)
+                        self.last_burst_at = time.monotonic()
+                        if i + 1 < n:
+                            loop.call_later(0.08, burst, i + 1)
+
+                    loop.call_later(0.2, burst, 0)
+                elif cmd == "PONG":
+                    self.pong_at = time.monotonic()
+                    self.transport.sendto(b"PONG,OK\r", addr)
+
+        transport, protocol = await loop.create_datagram_endpoint(
+            LateBurst, local_addr=("127.0.0.1", 0)
+        )
+        port = transport.get_extra_info("sockname")[1]
+        radio = Radio("127.0.0.1", port, timeout_s=0.15)
+        try:
+            await radio.start()
+            radio._psi_retry_at = time.monotonic() + 3600
+            with pytest.raises(RadioError, match="timeout waiting for PING"):
+                await radio.command("PING", timeout=0.15, expect_xml=False)
+            await radio.command("PONG", timeout=2, expect_xml=False, fail_fast=False)
+            assert protocol.last_burst_at > 0
+            assert protocol.pong_at >= protocol.last_burst_at + 0.30
+        finally:
+            await radio.close()
+            transport.close()
+
+    asyncio.run(_run())
+
+
+def test_snapshot_does_not_gsi_when_display_is_cached():
+    async def _run():
+        gsi = (
+            b'GSI,<XML>,\r<?xml version="1.0" encoding="utf-8"?>\r'
+            b'<ScannerInfo Mode="Scan Mode">'
+            b'<Property VOL="3" />'
+            b"</ScannerInfo>\r"
+        )
+        replies = {**_identify(), "GSI": [gsi]}
+        server, port, proto = await _serve(replies)
+        radio = Radio("127.0.0.1", port, timeout_s=2)
+        try:
+            await radio.start()
+            radio._psi_retry_at = time.monotonic() + 3600
+            await radio.gsi()
+            radio._last_psi = time.monotonic() - 30
+            before = list(proto.received)
+            snap = await radio.snapshot()
+            assert snap["property"]["VOL"] == "3"
+            assert proto.received == before
+        finally:
+            await radio.close()
+            server.close()
+
+    asyncio.run(_run())
 
 
 def test_assembler_exported():

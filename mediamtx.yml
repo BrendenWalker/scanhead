@@ -11,6 +11,12 @@
 logLevel: info
 logDestinations: [stdout]
 
+# Uniden tears the whole network task down (UDP 50536 included) if RTSP
+# sessions are opened and dropped in a loop. Squelch gaps and a lost RTP
+# packet are not a dead stream. Stay connected through them.
+readTimeout: 30s
+writeTimeout: 30s
+
 rtmp: false
 srt: false
 rtsp: true
