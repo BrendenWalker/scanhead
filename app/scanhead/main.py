@@ -78,8 +78,10 @@ def create_app(settings: Settings | None = None, radio: Radio | None = None) -> 
     @app.get("/api/health")
     async def health():
         error = getattr(radio, "last_error", None)
+        age = radio.psi_age_s()
+        live = age is not None and age < 3.0
         return {
-            "ok": bool(radio.model) and not error,
+            "ok": bool(radio.model) and (live or not error),
             "model": radio.model,
             "version": radio.version,
             "scanner": f"{settings.scanner_ip}:{settings.scanner_port}",

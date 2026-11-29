@@ -381,7 +381,7 @@
     const health = await pollHealth();
     if (health.ok) {
       try {
-        await refreshStatus(true);
+        await refreshStatus(false);
       } catch (err) {
         setRadioError(err.message);
       }

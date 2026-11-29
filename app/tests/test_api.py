@@ -181,6 +181,17 @@ def test_radio_error_is_502():
         assert "timeout" in res.json()["detail"]
 
 
+def test_health_ok_when_psi_is_live_despite_command_timeout():
+    radio = FakeRadio()
+    radio.last_error = "timeout waiting for KEY"
+    radio.psi_age = 0.4
+    with _client(radio)[0] as client:
+        body = client.get("/api/health").json()
+        assert body["ok"] is True
+        assert body["error"] == "timeout waiting for KEY"
+        assert body["psiAgeS"] == 0.4
+
+
 def test_health_reports_unreachable_radio():
     radio = FakeRadio()
     radio.model = ""

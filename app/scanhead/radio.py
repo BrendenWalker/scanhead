@@ -65,7 +65,6 @@ class Radio:
         self._psi_sent_at = 0.0
         self._psi_retry_at = 0.0
         self._psi_backoff = 3.0
-        self._psi_refresh_s = 90.0
         self._need_drain = False
         self._watchdog: asyncio.Task | None = None
         self.last_error: str | None = None
@@ -99,6 +98,7 @@ class Radio:
             log.info("connected to %s (%s) at %s:%s", self.model, self.version, self.host, self.port)
         except Exception:
             log.exception("identify failed")
+        self._psi_retry_at = time.monotonic() + self._psi_backoff
         self._ensure_watchdog()
 
     async def close(self) -> None:
@@ -190,6 +190,13 @@ class Radio:
         pending = self._pending
         if frame.cmd == "PSI" and frame.is_xml:
             self._accept_psi(frame)
+            if (
+                pending is not None
+                and pending.cmd == "PSI"
+                and not pending.expect_xml
+                and not pending.future.done()
+            ):
+                pending.future.set_result(split_frame("PSI,OK"))
             return
         if pending is None or frame.cmd != pending.cmd:
             if frame.cmd != "PSI":
@@ -242,7 +249,9 @@ class Radio:
         async with self._lock:
             await self._wait_until_quiet()
             if fail_fast:
-                self._raise_if_recent_error()
+                age = self.psi_age_s()
+                if age is None or age >= 2.0:
+                    self._raise_if_recent_error()
             if self._transport is None:
                 raise RadioError("radio is not connected")
             loop = self._loop or asyncio.get_running_loop()
@@ -273,6 +282,9 @@ class Radio:
         """
         if not self._need_drain:
             return
+        if self._last_psi and (time.monotonic() - self._last_psi) < 2.0:
+            self._need_drain = False
+            return
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             idle = 999.0 if not self._last_rx else time.monotonic() - self._last_rx
@@ -284,9 +296,9 @@ class Radio:
     def _should_renew_psi(self, now: float | None = None) -> bool:
         """True when a PSI refresh is safe.
 
-        Uniden stops an active push after about two minutes, so a live stream
-        is renewed on a slow cadence. A stale stream backs off. Packets closer
-        than 150ms apart are one XML burst; sending into that burst wedges the radio.
+        A stale stream backs off. Packets closer than 150ms apart are one XML
+        burst; sending into that burst wedges the radio. A live push is left
+        alone — Uniden will idle on its own, and a 90s poke is what wedges it.
         """
         now = time.monotonic() if now is None else now
         if self._last_rx and (now - self._last_rx) < 0.15:
@@ -295,7 +307,7 @@ class Radio:
             return False
         age = None if not self._last_psi else now - self._last_psi
         if age is not None and age < 2.0:
-            return (now - self._psi_sent_at) >= self._psi_refresh_s
+            return False
         return True
 
     async def identify(self) -> dict:
@@ -343,10 +355,7 @@ class Radio:
             if not self._should_renew_psi(now):
                 continue
             age = self.psi_age_s()
-            if age is None or age >= 2.0:
-                log.info("PSI stale (%s), re-subscribing", "never" if age is None else f"{age:.1f}s")
-            else:
-                log.debug("PSI keepalive")
+            log.info("PSI stale (%s), re-subscribing", "never" if age is None else f"{age:.1f}s")
             try:
                 if not self.model:
                     mdl = await self.command("MDL", timeout=2.0, fail_fast=False)

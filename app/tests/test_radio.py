@@ -309,11 +309,56 @@ def test_psi_renew_waits_out_a_burst_and_a_live_stream():
     assert radio._should_renew_psi(now) is False
 
     radio._psi_sent_at = now - 100
+    assert radio._should_renew_psi(now) is False
+
+    radio._last_psi = now - 10
+    radio._psi_sent_at = now - 10
     assert radio._should_renew_psi(now) is True
 
     radio._last_psi = 0
     radio._psi_sent_at = now
     assert radio._should_renew_psi(now) is True
+
+
+def test_live_psi_skips_drain_after_timeout():
+    radio = Radio("127.0.0.1", 9)
+    radio._need_drain = True
+    radio._last_psi = time.monotonic()
+    radio._last_rx = time.monotonic()
+
+    async def _run():
+        t0 = time.monotonic()
+        await radio._wait_until_quiet()
+        assert time.monotonic() - t0 < 0.2
+        assert radio._need_drain is False
+
+    asyncio.run(_run())
+
+
+async def _psi_xml_completes_subscribe_without_ok():
+    psi = (
+        b'PSI,<XML>,\r<?xml version="1.0" encoding="utf-8"?>\r'
+        b'<ScannerInfo Mode="Scan Mode">'
+        b'<Property VOL="4" />'
+        b"</ScannerInfo>\r"
+    )
+    replies = {**_identify(), "PSI,500": [psi]}
+    server, port, _ = await _serve(replies)
+    radio = Radio("127.0.0.1", port, timeout_s=1, psi_interval_ms=500)
+    try:
+        await radio.start()
+        radio._psi_retry_at = time.monotonic() + 3600
+        await radio.command("PSI,500", expect_xml=False, timeout=1.0, fail_fast=False)
+        assert radio.last_error is None
+        assert radio._need_drain is False
+        assert radio.psi_age_s() is not None
+    finally:
+        await radio.close()
+        server.close()
+
+
+def test_psi_xml_completes_subscribe_without_ok():
+    asyncio.run(_psi_xml_completes_subscribe_without_ok())
 
 
 def test_command_waits_out_late_datagrams_after_timeout():
