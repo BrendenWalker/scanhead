@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 
 import pytest
@@ -290,6 +291,121 @@ def test_radio_close_goodbye_logs_no_reply(caplog):
 
 def test_radio_close_preempts_in_flight_command(caplog):
     asyncio.run(_close_preempts_in_flight_command(caplog))
+
+
+def _radio_debug(caplog):
+    return [r.message for r in caplog.records if r.name == "scanhead.radio"]
+
+
+async def _start_logs_conn_state(caplog):
+    server, port, _ = await _serve(_identify())
+    radio = Radio("127.0.0.1", port, timeout_s=2)
+    try:
+        with caplog.at_level("DEBUG", logger="scanhead.radio"):
+            await radio.start()
+        messages = _radio_debug(caplog)
+        assert any(
+            "event=start" in message
+            and "transport=yes" in message
+            and "local=127.0.0.1:" in message
+            and f"remote=127.0.0.1:{port}" in message
+            for message in messages
+        )
+    finally:
+        await radio.close()
+        server.close()
+
+
+async def _timeout_logs_pending_and_drain(caplog):
+    replies = {"MDL": None, "PSI,0": [b"PSI,OK\r"]}
+    server, port, _ = await _serve(replies)
+    radio = Radio("127.0.0.1", port, timeout_s=0.2)
+    try:
+        with caplog.at_level("DEBUG", logger="scanhead.radio"):
+            await radio.start()
+            messages = _radio_debug(caplog)
+            await radio.close()
+        assert any(
+            "event=timeout" in message and "pending=MDL" in message and "drain=yes" in message
+            for message in messages
+        )
+        assert any("event=close" in message and "transport=no" in message for message in _radio_debug(caplog))
+    finally:
+        server.close()
+
+
+async def _command_debug_logs_name_only(caplog):
+    server, port, _ = await _serve(_identify())
+    radio = Radio("127.0.0.1", port, timeout_s=2)
+    try:
+        await radio.start()
+        caplog.clear()
+        with caplog.at_level("DEBUG", logger="scanhead.radio"):
+            with pytest.raises(RadioError):
+                await radio.command("LCR,47.6000,-122.3000,1", expect_xml=False)
+        messages = _radio_debug(caplog)
+        assert any("event=command" in message and "pending=LCR" in message for message in messages)
+        assert all("47.6000" not in message for message in messages)
+    finally:
+        await radio.close()
+        server.close()
+
+
+async def _start_warns_when_transport_already_open(caplog):
+    server, port, _ = await _serve(_identify())
+    radio = Radio("127.0.0.1", port, timeout_s=2)
+    first = None
+    try:
+        await radio.start()
+        first = radio._transport
+        caplog.clear()
+        with caplog.at_level("INFO", logger="scanhead.radio"):
+            await radio.start()
+        assert any(
+            "replacing open transport" in r.message and r.levelno >= logging.WARNING for r in caplog.records
+        )
+        assert first.is_closing() is False
+    finally:
+        await radio.close()
+        if first is not None and not first.is_closing():
+            first.close()
+        server.close()
+
+
+async def _watchdog_logs_conn_state(caplog):
+    server, port, _ = await _serve(_identify())
+    radio = Radio("127.0.0.1", port, timeout_s=2)
+    try:
+        await radio.start()
+        caplog.clear()
+        with caplog.at_level("DEBUG", logger="scanhead.radio"):
+            await asyncio.sleep(1.15)
+        assert any(
+            "event=watchdog" in message and "transport=yes" in message for message in _radio_debug(caplog)
+        )
+    finally:
+        await radio.close()
+        server.close()
+
+
+def test_radio_start_logs_conn_state(caplog):
+    asyncio.run(_start_logs_conn_state(caplog))
+
+
+def test_radio_timeout_logs_pending_and_drain(caplog):
+    asyncio.run(_timeout_logs_pending_and_drain(caplog))
+
+
+def test_radio_command_debug_logs_name_only(caplog):
+    asyncio.run(_command_debug_logs_name_only(caplog))
+
+
+def test_radio_start_warns_when_transport_already_open(caplog):
+    asyncio.run(_start_warns_when_transport_already_open(caplog))
+
+
+def test_radio_watchdog_logs_conn_state(caplog):
+    asyncio.run(_watchdog_logs_conn_state(caplog))
 
 
 def test_psi_renew_waits_out_a_burst_and_a_live_stream():

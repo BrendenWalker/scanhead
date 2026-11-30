@@ -18,6 +18,17 @@ class Settings:
     command_timeout_s: float = 8.0
     glt_timeout_s: float = 15.0
     app_version: str = PACKAGE_VERSION
+    log_level: str = "INFO"
+
+
+_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+
+
+def _log_level(raw: str | None) -> str:
+    level = (raw or "INFO").strip().upper()
+    if level not in _LOG_LEVELS:
+        return "INFO"
+    return level
 
 
 def load_settings() -> Settings:
@@ -35,4 +46,5 @@ def load_settings() -> Settings:
         command_timeout_s=float(os.environ.get("COMMAND_TIMEOUT_S", "8")),
         glt_timeout_s=float(os.environ.get("GLT_TIMEOUT_S", "15")),
         app_version=os.environ.get("SCANHEAD_VERSION", "").strip() or PACKAGE_VERSION,
+        log_level=_log_level(os.environ.get("LOG_LEVEL")),
     )

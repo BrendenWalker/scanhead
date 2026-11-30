@@ -46,6 +46,8 @@ def test_compose_yaml_builds_locally_with_host_network():
     assert "${MEDIAMTX_TAG:-1-ffmpeg}" in text
     assert "SCANNER_IP" in text
     assert "SCANNER_RTSP_IP" in text
+    assert "LOG_LEVEL" in text
+    assert "${LOG_LEVEL:-INFO}" in text
     assert "rtsp://${SCANNER_RTSP_IP" in text
     assert "./mediamtx.yml:/mediamtx.yml:ro" in text
     assert "MTX_PATHS_RAW_SOURCE" in text
@@ -134,6 +136,9 @@ def test_portainer_stack_pulls_published_image():
     assert "rtsp://${SCANNER_RTSP_IP" in text
     assert "SCANNER_IP" in env
     assert "SCANNER_RTSP_IP" in env
+    assert "LOG_LEVEL" in text
+    assert "${LOG_LEVEL:-INFO}" in text
+    assert "LOG_LEVEL" in env
     assert "derpmhichurp" in env
     assert "IMAGE_TAG=latest" in env
     assert "WEBRTC_HOST" in env

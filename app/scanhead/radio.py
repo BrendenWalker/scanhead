@@ -78,6 +78,10 @@ class Radio:
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
+        if self._transport is not None:
+            log.warning("conn event=start replacing open transport %s", self._conn_detail())
+        else:
+            self._debug_conn("start")
         infos = await self._loop.getaddrinfo(
             self.host,
             self.port,
@@ -90,6 +94,7 @@ class Radio:
             remote_addr=self._remote,
         )
         self._transport = transport
+        self._debug_conn("start")
         try:
             mdl = await self.command("MDL")
             self.model = mdl.fields[1] if len(mdl.fields) > 1 else ""
@@ -118,11 +123,13 @@ class Radio:
         pending = self._pending
         if pending is not None and not pending.future.done():
             pending.future.set_exception(RadioError("radio closing"))
+        self._debug_conn("close")
         # Let the cancelled command release ``_lock`` before we take it for goodbye.
         await asyncio.sleep(0)
 
         if self._transport is None:
             log.info("control goodbye: PSI,0 skipped (not connected)")
+            self._debug_conn("close")
             return
 
         try:
@@ -139,6 +146,7 @@ class Radio:
             if self._transport is not None:
                 self._transport.close()
                 self._transport = None
+            self._debug_conn("close")
 
     def subscribe(self) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue(maxsize=8)
@@ -173,6 +181,39 @@ class Radio:
     def _clear_error(self) -> None:
         self.last_error = None
         self._error_at = 0.0
+
+    def _fmt_age(self, stamp: float) -> str:
+        if not stamp:
+            return "never"
+        return f"{time.monotonic() - stamp:.1f}s"
+
+    def _conn_detail(self) -> str:
+        transport = self._transport
+        if transport is None:
+            local = "none"
+            up = "no"
+        else:
+            up = "yes"
+            sockname = transport.get_extra_info("sockname")
+            local = f"{sockname[0]}:{sockname[1]}" if sockname else "unknown"
+        remote = self._remote
+        remote_s = f"{remote[0]}:{remote[1]}" if remote else "none"
+        pending = self._pending.cmd if self._pending is not None else "none"
+        watchdog = self._watchdog is not None and not self._watchdog.done()
+        return (
+            f"transport={up} local={local} remote={remote_s} "
+            f"closed={'yes' if self._closed else 'no'} pending={pending} "
+            f"lock={'yes' if self._lock.locked() else 'no'} "
+            f"drain={'yes' if self._need_drain else 'no'} "
+            f"rx_age={self._fmt_age(self._last_rx)} psi_age={self._fmt_age(self._last_psi)} "
+            f"listeners={len(self._listeners)} watchdog={'yes' if watchdog else 'no'} "
+            f"backoff={self._psi_backoff:.1f} error={self.last_error or 'none'}"
+        )
+
+    def _debug_conn(self, event: str) -> None:
+        if not log.isEnabledFor(logging.DEBUG):
+            return
+        log.debug("conn event=%s %s", event, self._conn_detail())
 
     def _raise_if_recent_error(self, min_age_s: float = 2.0) -> None:
         if not self.last_error:
@@ -253,12 +294,14 @@ class Radio:
                 if age is None or age >= 2.0:
                     self._raise_if_recent_error()
             if self._transport is None:
+                self._debug_conn("not-connected")
                 raise RadioError("radio is not connected")
             loop = self._loop or asyncio.get_running_loop()
             future: asyncio.Future = loop.create_future()
             pending = _Pending(cmd=name, expect_xml=expect_xml, future=future)
             self._pending = pending
             try:
+                self._debug_conn("command")
                 payload = cmd if cmd.endswith("\r") else f"{cmd}\r"
                 self._send(payload.encode("ascii", errors="strict"))
                 result = await asyncio.wait_for(future, wait)
@@ -270,6 +313,7 @@ class Radio:
                 # The scanner is still emitting the previous reply. Another
                 # command here locks its network task until power cycle.
                 self._need_drain = True
+                self._debug_conn("timeout")
                 raise err from exc
             finally:
                 self._pending = None
@@ -351,6 +395,7 @@ class Radio:
             await asyncio.sleep(1.0)
             if self._transport is None:
                 return
+            self._debug_conn("watchdog")
             now = time.monotonic()
             if not self._should_renew_psi(now):
                 continue

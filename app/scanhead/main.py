@@ -30,6 +30,11 @@ log = logging.getLogger("scanhead")
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
 
+def apply_log_level(level: str) -> None:
+    """Set the scanhead logger. basicConfig is a no-op once uvicorn has handlers."""
+    logging.getLogger("scanhead").setLevel(level)
+
+
 def _http_error(exc: RadioError) -> HTTPException:
     return HTTPException(status_code=502, detail=str(exc))
 
@@ -59,6 +64,7 @@ def create_app(settings: Settings | None = None, radio: Radio | None = None) -> 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        apply_log_level(settings.log_level)
         await radio.start()
         try:
             await radio.gsi()

@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 
 from scanhead import __version__
@@ -46,3 +48,38 @@ def test_load_settings_app_version_from_env(monkeypatch):
     monkeypatch.setenv("SCANHEAD_VERSION", "1.2.3")
     settings = load_settings()
     assert settings.app_version == "1.2.3"
+
+
+def test_load_settings_log_level_defaults_to_info(monkeypatch):
+    monkeypatch.setenv("SCANNER_IP", "127.0.0.1")
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
+    settings = load_settings()
+    assert settings.log_level == "INFO"
+
+
+def test_load_settings_log_level_debug(monkeypatch):
+    monkeypatch.setenv("SCANNER_IP", "127.0.0.1")
+    monkeypatch.setenv("LOG_LEVEL", "debug")
+    settings = load_settings()
+    assert settings.log_level == "DEBUG"
+
+
+def test_load_settings_log_level_unknown_stays_info(monkeypatch):
+    monkeypatch.setenv("SCANNER_IP", "127.0.0.1")
+    monkeypatch.setenv("LOG_LEVEL", "DEUBG")
+    settings = load_settings()
+    assert settings.log_level == "INFO"
+
+
+def test_apply_log_level_sets_scanhead_logger():
+    from scanhead.main import apply_log_level
+
+    logger = logging.getLogger("scanhead")
+    previous = logger.level
+    try:
+        apply_log_level("DEBUG")
+        assert logger.level == logging.DEBUG
+        apply_log_level("INFO")
+        assert logger.level == logging.INFO
+    finally:
+        logger.setLevel(previous)
