@@ -16,10 +16,9 @@ log = logging.getLogger("scanhead.radio")
 
 StatusHandler = Callable[[dict], None]
 
-# After a PSI timeout the radio's network task is half-wedged; poking every 30s
-# locks UDP and RTSP until a power cycle. Wait this long before one more try so
-# a power-cycled radio can recover without restarting ScanHead.
-_PSI_DEAD_BACKOFF_S = 600.0
+# Brief PSI gaps are normal. Reclaiming at 2s was sending PSI,~ every few
+# minutes and eventually locking the Uniden network task until power cycle.
+_PSI_STALE_S = 60.0
 
 
 class RadioError(Exception):
@@ -70,6 +69,7 @@ class Radio:
         self._psi_sent_at = 0.0
         self._psi_retry_at = 0.0
         self._psi_backoff = 3.0
+        self._psi_give_up = False
         self._need_drain = False
         self._watchdog: asyncio.Task | None = None
         self.last_error: str | None = None
@@ -346,28 +346,26 @@ class Radio:
         """True when a PSI refresh is safe.
 
         A stale stream backs off. Packets closer than 150ms apart are one XML
-        burst; sending into that burst wedges the radio. A live push is left
-        alone — Uniden will idle on its own, and a 90s poke is what wedges it.
+        burst; sending into that burst wedges the radio. Gaps under
+        ``_PSI_STALE_S`` are left alone — reclaiming those is what wedges it.
+        After a timeout, reclaim stays off until process restart.
         """
         now = time.monotonic() if now is None else now
+        if self._psi_give_up:
+            return False
         if self._last_rx and (now - self._last_rx) < 0.15:
             return False
         if now < self._psi_retry_at:
             return False
         age = None if not self._last_psi else now - self._last_psi
-        if age is not None and age < 2.0:
+        if age is not None and age < _PSI_STALE_S:
             return False
         return True
 
     def _psi_resubscribe_failed(self, exc: Exception) -> None:
-        """Park the watchdog after a timeout so we do not wedge the radio."""
-        self._psi_backoff = _PSI_DEAD_BACKOFF_S
-        self._psi_retry_at = time.monotonic() + self._psi_backoff
-        log.warning(
-            "PSI re-subscribe failed: %s; next try in %.0fs",
-            exc,
-            self._psi_backoff,
-        )
+        """Stop reclaiming after a timeout; further pokes lock the radio."""
+        self._psi_give_up = True
+        log.warning("PSI re-subscribe failed: %s; giving up until restart", exc)
 
     async def identify(self) -> dict:
         mdl = await self.command("MDL")

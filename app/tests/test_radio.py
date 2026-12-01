@@ -412,7 +412,7 @@ def test_psi_renew_waits_out_a_burst_and_a_live_stream():
     radio = Radio("127.0.0.1", 9)
     now = 1000.0
     radio._last_rx = now - 0.05
-    radio._last_psi = now - 10
+    radio._last_psi = now - 90
     assert radio._should_renew_psi(now) is False
 
     radio._last_rx = now - 1.0
@@ -420,15 +420,16 @@ def test_psi_renew_waits_out_a_burst_and_a_live_stream():
     assert radio._should_renew_psi(now) is False
 
     radio._psi_retry_at = 0
-    radio._last_psi = now - 0.2
-    radio._psi_sent_at = now - 10
-    assert radio._should_renew_psi(now) is False
-
-    radio._psi_sent_at = now - 100
-    assert radio._should_renew_psi(now) is False
-
     radio._last_psi = now - 10
     radio._psi_sent_at = now - 10
+    # Brief gaps must not trigger reclaim; that poke wedges the radio.
+    assert radio._should_renew_psi(now) is False
+
+    radio._last_psi = now - 59
+    assert radio._should_renew_psi(now) is False
+
+    radio._last_psi = now - 60
+    radio._psi_sent_at = now - 60
     assert radio._should_renew_psi(now) is True
 
     radio._last_psi = 0
@@ -436,18 +437,19 @@ def test_psi_renew_waits_out_a_burst_and_a_live_stream():
     assert radio._should_renew_psi(now) is True
 
 
-def test_psi_resubscribe_failure_backs_off_for_minutes():
-    """A quiet radio that times out must not be poked every 30s until power cycle."""
+def test_psi_resubscribe_failure_stops_until_restart():
+    """After a PSI timeout, do not poke again for the life of this process."""
     radio = Radio("127.0.0.1", 9)
-    radio._psi_backoff = 3.0
-    before = time.monotonic()
+    radio._last_rx = time.monotonic() - 120
+    radio._last_psi = time.monotonic() - 120
+    radio._psi_retry_at = 0
     radio._psi_resubscribe_failed(RadioError("timeout waiting for PSI"))
-    assert radio._psi_backoff >= 600.0
-    assert radio._psi_retry_at >= before + 599.0
-    assert radio._should_renew_psi(before + 60.0) is False
+    assert radio._psi_give_up is True
+    assert radio._should_renew_psi() is False
+    assert radio._should_renew_psi(time.monotonic() + 10_000) is False
 
 
-async def _psi_watchdog_uses_long_backoff_after_timeout(caplog):
+async def _psi_watchdog_stops_after_timeout(caplog):
     replies = {**_identify(), "PSI,500": None, "PSI,0": [b"PSI,OK\r"]}
     server, port, _ = await _serve(replies)
     radio = Radio("127.0.0.1", port, timeout_s=0.2)
@@ -456,28 +458,26 @@ async def _psi_watchdog_uses_long_backoff_after_timeout(caplog):
         if radio._watchdog is not None:
             radio._watchdog.cancel()
             radio._watchdog = None
-        radio._last_psi = time.monotonic() - 10
-        radio._last_rx = time.monotonic() - 10
+        radio._last_psi = time.monotonic() - 120
+        radio._last_rx = time.monotonic() - 120
         radio._psi_retry_at = 0
-        radio._psi_backoff = 3.0
         with caplog.at_level("WARNING", logger="scanhead.radio"):
-            # Drive one renew the same way the watchdog does.
             try:
                 await radio.command(
                     f"PSI,{radio.psi_interval_ms}", expect_xml=False, timeout=0.2, fail_fast=False
                 )
             except RadioError as exc:
                 radio._psi_resubscribe_failed(exc)
-        assert radio._psi_backoff >= 600.0
+        assert radio._psi_give_up is True
         assert radio._should_renew_psi() is False
-        assert any("next try in" in r.message for r in caplog.records)
+        assert any("until restart" in r.message for r in caplog.records)
     finally:
         await radio.close()
         server.close()
 
 
-def test_psi_watchdog_uses_long_backoff_after_timeout(caplog):
-    asyncio.run(_psi_watchdog_uses_long_backoff_after_timeout(caplog))
+def test_psi_watchdog_stops_after_timeout(caplog):
+    asyncio.run(_psi_watchdog_stops_after_timeout(caplog))
 
 
 def test_live_psi_skips_drain_after_timeout():
