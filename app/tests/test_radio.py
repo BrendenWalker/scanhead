@@ -408,76 +408,41 @@ def test_radio_watchdog_logs_conn_state(caplog):
     asyncio.run(_watchdog_logs_conn_state(caplog))
 
 
-def test_psi_renew_waits_out_a_burst_and_a_live_stream():
+def test_psi_never_auto_renews():
+    """Boot psi_start is the only subscribe; reclaim wedges the Uniden network task."""
     radio = Radio("127.0.0.1", 9)
     now = 1000.0
-    radio._last_rx = now - 0.05
-    radio._last_psi = now - 90
-    assert radio._should_renew_psi(now) is False
-
-    radio._last_rx = now - 1.0
-    radio._psi_retry_at = now + 10
-    assert radio._should_renew_psi(now) is False
-
     radio._psi_retry_at = 0
-    radio._last_psi = now - 10
-    radio._psi_sent_at = now - 10
-    # Brief gaps must not trigger reclaim; that poke wedges the radio.
+    radio._last_rx = now - 120
+    radio._last_psi = now - 120
     assert radio._should_renew_psi(now) is False
-
-    radio._last_psi = now - 59
-    assert radio._should_renew_psi(now) is False
-
-    radio._last_psi = now - 60
-    radio._psi_sent_at = now - 60
-    assert radio._should_renew_psi(now) is True
-
     radio._last_psi = 0
-    radio._psi_sent_at = now
-    assert radio._should_renew_psi(now) is True
+    assert radio._should_renew_psi(now) is False
 
 
-def test_psi_resubscribe_failure_stops_until_restart():
-    """After a PSI timeout, do not poke again for the life of this process."""
-    radio = Radio("127.0.0.1", 9)
-    radio._last_rx = time.monotonic() - 120
-    radio._last_psi = time.monotonic() - 120
-    radio._psi_retry_at = 0
-    radio._psi_resubscribe_failed(RadioError("timeout waiting for PSI"))
-    assert radio._psi_give_up is True
-    assert radio._should_renew_psi() is False
-    assert radio._should_renew_psi(time.monotonic() + 10_000) is False
-
-
-async def _psi_watchdog_stops_after_timeout(caplog):
-    replies = {**_identify(), "PSI,500": None, "PSI,0": [b"PSI,OK\r"]}
-    server, port, _ = await _serve(replies)
-    radio = Radio("127.0.0.1", port, timeout_s=0.2)
+async def _psi_watchdog_does_not_resubscribe_when_stale(caplog):
+    replies = {**_identify(), "PSI,500": [b"PSI,OK\r"], "PSI,0": [b"PSI,OK\r"]}
+    server, port, proto = await _serve(replies)
+    radio = Radio("127.0.0.1", port, timeout_s=2)
     try:
         await radio.start()
-        if radio._watchdog is not None:
-            radio._watchdog.cancel()
-            radio._watchdog = None
+        await radio.psi_start(500)
+        before = list(proto.received)
         radio._last_psi = time.monotonic() - 120
         radio._last_rx = time.monotonic() - 120
         radio._psi_retry_at = 0
-        with caplog.at_level("WARNING", logger="scanhead.radio"):
-            try:
-                await radio.command(
-                    f"PSI,{radio.psi_interval_ms}", expect_xml=False, timeout=0.2, fail_fast=False
-                )
-            except RadioError as exc:
-                radio._psi_resubscribe_failed(exc)
-        assert radio._psi_give_up is True
-        assert radio._should_renew_psi() is False
-        assert any("until restart" in r.message for r in caplog.records)
+        caplog.clear()
+        with caplog.at_level("INFO", logger="scanhead.radio"):
+            await asyncio.sleep(1.2)
+        assert not any("re-subscribing" in r.message for r in caplog.records)
+        assert proto.received == before
     finally:
         await radio.close()
         server.close()
 
 
-def test_psi_watchdog_stops_after_timeout(caplog):
-    asyncio.run(_psi_watchdog_stops_after_timeout(caplog))
+def test_psi_watchdog_does_not_resubscribe_when_stale(caplog):
+    asyncio.run(_psi_watchdog_does_not_resubscribe_when_stale(caplog))
 
 
 def test_live_psi_skips_drain_after_timeout():

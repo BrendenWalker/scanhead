@@ -16,11 +16,6 @@ log = logging.getLogger("scanhead.radio")
 
 StatusHandler = Callable[[dict], None]
 
-# Brief PSI gaps are normal. Reclaiming at 2s was sending PSI,~ every few
-# minutes and eventually locking the Uniden network task until power cycle.
-_PSI_STALE_S = 60.0
-
-
 class RadioError(Exception):
     def __init__(self, message: str, fields: list[str] | None = None):
         super().__init__(message)
@@ -69,7 +64,6 @@ class Radio:
         self._psi_sent_at = 0.0
         self._psi_retry_at = 0.0
         self._psi_backoff = 3.0
-        self._psi_give_up = False
         self._need_drain = False
         self._watchdog: asyncio.Task | None = None
         self.last_error: str | None = None
@@ -343,29 +337,12 @@ class Radio:
         self._need_drain = False
 
     def _should_renew_psi(self, now: float | None = None) -> bool:
-        """True when a PSI refresh is safe.
+        """Never auto-reclaim PSI.
 
-        A stale stream backs off. Packets closer than 150ms apart are one XML
-        burst; sending into that burst wedges the radio. Gaps under
-        ``_PSI_STALE_S`` are left alone — reclaiming those is what wedges it.
-        After a timeout, reclaim stays off until process restart.
+        Boot ``psi_start`` is the only subscribe. Reclaim after a quiet gap
+        wedges the Uniden network task (UDP and/or RTSP) until power cycle.
         """
-        now = time.monotonic() if now is None else now
-        if self._psi_give_up:
-            return False
-        if self._last_rx and (now - self._last_rx) < 0.15:
-            return False
-        if now < self._psi_retry_at:
-            return False
-        age = None if not self._last_psi else now - self._last_psi
-        if age is not None and age < _PSI_STALE_S:
-            return False
-        return True
-
-    def _psi_resubscribe_failed(self, exc: Exception) -> None:
-        """Stop reclaiming after a timeout; further pokes lock the radio."""
-        self._psi_give_up = True
-        log.warning("PSI re-subscribe failed: %s; giving up until restart", exc)
+        return False
 
     async def identify(self) -> dict:
         mdl = await self.command("MDL")
@@ -403,37 +380,16 @@ class Radio:
             self._watchdog = loop.create_task(self._psi_watchdog(), name="psi-watchdog")
 
     async def _psi_watchdog(self) -> None:
-        """Uniden sends PSI only to the last UDP client. Reclaim if it goes quiet."""
+        """Emit connection debug only. Do not reclaim PSI (see ``_should_renew_psi``)."""
         while True:
             await asyncio.sleep(1.0)
             if self._transport is None:
                 return
             self._debug_conn("watchdog")
-            now = time.monotonic()
-            if not self._should_renew_psi(now):
-                continue
-            age = self.psi_age_s()
-            log.info("PSI stale (%s), re-subscribing", "never" if age is None else f"{age:.1f}s")
-            try:
-                if not self.model:
-                    mdl = await self.command("MDL", timeout=2.0, fail_fast=False)
-                    self.model = mdl.fields[1] if len(mdl.fields) > 1 else ""
-                    ver = await self.command("VER", timeout=2.0, fail_fast=False)
-                    self.version = ",".join(ver.fields[1:]) if len(ver.fields) > 1 else ""
-                    log.info("connected to %s (%s) at %s:%s", self.model, self.version, self.host, self.port)
-                await self.command(
-                    f"PSI,{self.psi_interval_ms}", expect_xml=False, timeout=2.0, fail_fast=False
-                )
-                sent = time.monotonic()
-                self._psi_sent_at = sent
-                self._psi_backoff = 3.0
-                self._psi_retry_at = sent + self._psi_backoff
-            except RadioError as exc:
-                self._psi_resubscribe_failed(exc)
 
     async def snapshot(self, force: bool = False) -> dict:
-        # A quiet PSI is the watchdog's job. GSI here is a second full XML
-        # dump, and the UI calls this whenever the websocket is idle.
+        # Do not GSI on every idle poll. That is a second full XML dump and
+        # can wedge the radio the same way PSI reclaim did.
         if not force and self.status:
             return self.status
         if not self.status:
