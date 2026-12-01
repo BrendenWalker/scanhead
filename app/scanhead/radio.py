@@ -16,6 +16,11 @@ log = logging.getLogger("scanhead.radio")
 
 StatusHandler = Callable[[dict], None]
 
+# After a PSI timeout the radio's network task is half-wedged; poking every 30s
+# locks UDP and RTSP until a power cycle. Wait this long before one more try so
+# a power-cycled radio can recover without restarting ScanHead.
+_PSI_DEAD_BACKOFF_S = 600.0
+
 
 class RadioError(Exception):
     def __init__(self, message: str, fields: list[str] | None = None):
@@ -354,6 +359,16 @@ class Radio:
             return False
         return True
 
+    def _psi_resubscribe_failed(self, exc: Exception) -> None:
+        """Park the watchdog after a timeout so we do not wedge the radio."""
+        self._psi_backoff = _PSI_DEAD_BACKOFF_S
+        self._psi_retry_at = time.monotonic() + self._psi_backoff
+        log.warning(
+            "PSI re-subscribe failed: %s; next try in %.0fs",
+            exc,
+            self._psi_backoff,
+        )
+
     async def identify(self) -> dict:
         mdl = await self.command("MDL")
         ver = await self.command("VER")
@@ -416,9 +431,7 @@ class Radio:
                 self._psi_backoff = 3.0
                 self._psi_retry_at = sent + self._psi_backoff
             except RadioError as exc:
-                self._psi_retry_at = time.monotonic() + self._psi_backoff
-                self._psi_backoff = min(self._psi_backoff * 2, 30.0)
-                log.warning("PSI re-subscribe failed: %s", exc)
+                self._psi_resubscribe_failed(exc)
 
     async def snapshot(self, force: bool = False) -> dict:
         # A quiet PSI is the watchdog's job. GSI here is a second full XML
