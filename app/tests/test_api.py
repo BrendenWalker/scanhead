@@ -208,6 +208,17 @@ def test_health_reports_unreachable_radio():
         assert body["model"] == ""
 
 
+def test_health_ok_when_psi_quiet_within_reclaim_window():
+    """Uniden often idles PSI for >3s; that must not flash 'unreachable'."""
+    radio = FakeRadio()
+    radio.last_error = None
+    radio.psi_age = 10.0
+    with _client(radio)[0] as client:
+        body = client.get("/api/health").json()
+        assert body["ok"] is True
+        assert body["psiAgeS"] == 10.0
+
+
 def test_health_not_ok_when_psi_is_stale_without_error():
     radio = FakeRadio()
     radio.last_error = None
