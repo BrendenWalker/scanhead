@@ -16,6 +16,10 @@ log = logging.getLogger("scanhead.radio")
 
 StatusHandler = Callable[[dict], None]
 
+# Uniden can idle PSI for tens of seconds with no frames; reclaim only after a long quiet.
+# One failed reclaim often wedges UDP/RTSP until power cycle — give up after that.
+_PSI_STALE_S = 90.0
+
 class RadioError(Exception):
     def __init__(self, message: str, fields: list[str] | None = None):
         super().__init__(message)
@@ -69,6 +73,7 @@ class Radio:
         self.last_error: str | None = None
         self._error_at = 0.0
         self._closed = False
+        self._psi_give_up = False
 
     def _send(self, payload: bytes) -> None:
         if self._transport is None:
@@ -337,12 +342,31 @@ class Radio:
         self._need_drain = False
 
     def _should_renew_psi(self, now: float | None = None) -> bool:
-        """Never auto-reclaim PSI.
+        """True when PSI has been quiet long enough to reclaim once.
 
-        Boot ``psi_start`` is the only subscribe. Reclaim after a quiet gap
-        wedges the Uniden network task (UDP and/or RTSP) until power cycle.
+        After a failed reclaim (``_psi_give_up``), stays False until process restart.
         """
-        return False
+        if self._psi_give_up:
+            return False
+        now = time.monotonic() if now is None else now
+        if now < self._psi_retry_at:
+            return False
+        if self._last_rx and (now - self._last_rx) < 0.35:
+            return False
+        age = None if not self._last_psi else now - self._last_psi
+        if age is not None and age < _PSI_STALE_S:
+            return False
+        return True
+
+    def _psi_resubscribe_failed(self, exc: BaseException) -> None:
+        """Stop reclaim attempts for this process; operator must restart the app."""
+        self._psi_give_up = True
+        self._psi_retry_at = time.monotonic() + 86_400.0
+        log.error(
+            "PSI reclaim failed (%s); giving up until ScanHead restart. "
+            "If UDP/RTSP stay dead, power-cycle the scanner.",
+            exc,
+        )
 
     async def identify(self) -> dict:
         mdl = await self.command("MDL")
@@ -380,12 +404,22 @@ class Radio:
             self._watchdog = loop.create_task(self._psi_watchdog(), name="psi-watchdog")
 
     async def _psi_watchdog(self) -> None:
-        """Emit connection debug only. Do not reclaim PSI (see ``_should_renew_psi``)."""
         while True:
             await asyncio.sleep(1.0)
             if self._transport is None:
                 return
             self._debug_conn("watchdog")
+            if not self._should_renew_psi():
+                continue
+            log.info(
+                "PSI quiet >= %.0fs; re-subscribing at %sms",
+                _PSI_STALE_S,
+                self.psi_interval_ms,
+            )
+            try:
+                await self.psi_start()
+            except Exception as exc:
+                self._psi_resubscribe_failed(exc)
 
     async def snapshot(self, force: bool = False) -> dict:
         # Do not GSI on every idle poll. That is a second full XML dump and

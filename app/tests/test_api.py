@@ -208,6 +208,17 @@ def test_health_reports_unreachable_radio():
         assert body["model"] == ""
 
 
+def test_health_not_ok_when_psi_is_stale_without_error():
+    radio = FakeRadio()
+    radio.last_error = None
+    radio.psi_age = 100.0
+    with _client(radio)[0] as client:
+        body = client.get("/api/health").json()
+        assert body["ok"] is False
+        assert body["error"] is None
+        assert body["psiAgeS"] == 100.0
+
+
 def test_websocket_pushes_status():
     with _client()[0] as client:
         with client.websocket_connect("/api/ws") as ws:
