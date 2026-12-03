@@ -16,9 +16,9 @@ log = logging.getLogger("scanhead.radio")
 
 StatusHandler = Callable[[dict], None]
 
-# Shared with /api/health: PSI older than this means the live display is stale.
-# Do not use this to auto-reclaim — reclaim wedges the Uniden network task.
-_PSI_STALE_S = 90.0
+# 0.0.6 behavior: top up PSI when quiet this long; retry interval below.
+_PSI_RENEW_AFTER_S = 2.0
+_PSI_RETRY_S = 3.0
 
 class RadioError(Exception):
     def __init__(self, message: str, fields: list[str] | None = None):
@@ -341,12 +341,18 @@ class Radio:
         self._need_drain = False
 
     def _should_renew_psi(self, now: float | None = None) -> bool:
-        """Never auto-reclaim PSI.
+        """True when PSI has been quiet long enough to top up the subscribe.
 
-        Boot ``psi_start`` is the only subscribe. Reclaim after a quiet gap
-        wedges the Uniden network task (UDP and/or RTSP) until power cycle.
+        Matches 0.0.6: brief quiet → renew. Keeps the live display alive when
+        the Uniden stops pushing frames. Does not permanently give up on failure.
         """
-        return False
+        now = time.monotonic() if now is None else now
+        if now < self._psi_retry_at:
+            return False
+        age = None if not self._last_psi else now - self._last_psi
+        if age is not None and age < _PSI_RENEW_AFTER_S:
+            return False
+        return True
 
     async def identify(self) -> dict:
         mdl = await self.command("MDL")
@@ -384,12 +390,29 @@ class Radio:
             self._watchdog = loop.create_task(self._psi_watchdog(), name="psi-watchdog")
 
     async def _psi_watchdog(self) -> None:
-        """Emit connection debug only. Do not reclaim PSI (see ``_should_renew_psi``)."""
+        """Uniden sends PSI only to the last UDP client. Reclaim if it goes quiet."""
         while True:
             await asyncio.sleep(1.0)
             if self._transport is None:
                 return
             self._debug_conn("watchdog")
+            if not self._should_renew_psi():
+                continue
+            now = time.monotonic()
+            self._psi_retry_at = now + _PSI_RETRY_S
+            age = self.psi_age_s()
+            log.info(
+                "PSI stale (%s), re-subscribing",
+                "never" if age is None else f"{age:.1f}s",
+            )
+            try:
+                await self.command(
+                    f"PSI,{self.psi_interval_ms}",
+                    expect_xml=False,
+                    timeout=2.0,
+                )
+            except Exception:
+                log.warning("PSI re-subscribe failed", exc_info=True)
 
     async def snapshot(self, force: bool = False) -> dict:
         # Do not GSI on every idle poll. That is a second full XML dump and

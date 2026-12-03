@@ -208,8 +208,8 @@ def test_health_reports_unreachable_radio():
         assert body["model"] == ""
 
 
-def test_health_ok_when_psi_quiet_within_reclaim_window():
-    """Uniden often idles PSI for >3s; that must not flash 'unreachable'."""
+def test_health_ok_when_model_known_and_no_error_even_if_psi_quiet():
+    """Reclaim tops PSI back up; quiet gap alone must not flash unreachable."""
     radio = FakeRadio()
     radio.last_error = None
     radio.psi_age = 10.0
@@ -219,14 +219,14 @@ def test_health_ok_when_psi_quiet_within_reclaim_window():
         assert body["psiAgeS"] == 10.0
 
 
-def test_health_not_ok_when_psi_is_stale_without_error():
+def test_health_not_ok_when_psi_stale_and_command_error():
     radio = FakeRadio()
-    radio.last_error = None
+    radio.last_error = "timeout waiting for PSI"
     radio.psi_age = 100.0
     with _client(radio)[0] as client:
         body = client.get("/api/health").json()
         assert body["ok"] is False
-        assert body["error"] is None
+        assert body["error"] == "timeout waiting for PSI"
         assert body["psiAgeS"] == 100.0
 
 

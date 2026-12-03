@@ -24,7 +24,7 @@ from scanhead.models import (
     RecordBody,
     TargetBody,
 )
-from scanhead.radio import Radio, RadioError, _PSI_STALE_S
+from scanhead.radio import Radio, RadioError
 
 log = logging.getLogger("scanhead")
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -85,10 +85,9 @@ def create_app(settings: Settings | None = None, radio: Radio | None = None) -> 
     async def health():
         error = getattr(radio, "last_error", None)
         age = radio.psi_age_s()
-        # Match reclaim window: brief Uniden PSI idle must not flip ok (UI flash).
-        stale = age is not None and age >= _PSI_STALE_S
+        live = age is not None and age < 3.0
         return {
-            "ok": bool(radio.model) and not stale,
+            "ok": bool(radio.model) and (live or not error),
             "model": radio.model,
             "version": radio.version,
             "scanner": f"{settings.scanner_ip}:{settings.scanner_port}",
