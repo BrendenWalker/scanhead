@@ -192,6 +192,20 @@ def test_health_ok_when_psi_is_live_despite_command_timeout():
         assert body["psiAgeS"] == 0.4
 
 
+def test_health_ok_when_psi_live_even_without_model():
+    """Boot MDL can fail while PSI still flows; that must not flash unreachable."""
+    radio = FakeRadio()
+    radio.model = ""
+    radio.version = ""
+    radio.last_error = None
+    radio.psi_age = 0.2
+    with _client(radio)[0] as client:
+        body = client.get("/api/health").json()
+        assert body["ok"] is True
+        assert body["model"] == ""
+        assert body["psiAgeS"] == 0.2
+
+
 def test_health_reports_unreachable_radio():
     radio = FakeRadio()
     radio.model = ""

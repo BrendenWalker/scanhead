@@ -86,8 +86,10 @@ def create_app(settings: Settings | None = None, radio: Radio | None = None) -> 
         error = getattr(radio, "last_error", None)
         age = radio.psi_age_s()
         live = age is not None and age < 3.0
+        # Live PSI means the radio is reachable even if boot MDL/VER missed.
+        ok = live or (bool(radio.model) and not error)
         return {
-            "ok": bool(radio.model) and (live or not error),
+            "ok": ok,
             "model": radio.model,
             "version": radio.version,
             "scanner": f"{settings.scanner_ip}:{settings.scanner_port}",

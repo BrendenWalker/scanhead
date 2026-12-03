@@ -428,6 +428,44 @@ def test_psi_renews_like_0_0_6_after_brief_quiet():
     assert radio._should_renew_psi(now) is True
 
 
+def test_should_retry_identify_when_model_empty():
+    radio = Radio("127.0.0.1", 9)
+    now = 1000.0
+    radio._identify_retry_at = 0
+    radio.model = ""
+    assert radio._should_retry_identify(now) is True
+    radio._identify_retry_at = now + 1.0
+    assert radio._should_retry_identify(now) is False
+    radio._identify_retry_at = 0
+    radio.model = "BCD536HP"
+    assert radio._should_retry_identify(now) is False
+
+
+async def _watchdog_retries_identify_when_model_empty():
+    replies = {**_identify(), "PSI,500": [b"PSI,OK\r"], "PSI,0": [b"PSI,OK\r"]}
+    server, port, _ = await _serve(replies)
+    radio = Radio("127.0.0.1", port, timeout_s=2)
+    try:
+        await radio.start()
+        await radio.psi_start(500)
+        assert radio.model == "BCD536HP"
+        radio.model = ""
+        radio.version = ""
+        radio._identify_retry_at = 0
+        radio._last_psi = time.monotonic()
+        radio._psi_retry_at = time.monotonic() + 3600
+        await asyncio.sleep(1.2)
+        assert radio.model == "BCD536HP"
+        assert radio.version
+    finally:
+        await radio.close()
+        server.close()
+
+
+def test_watchdog_retries_identify_when_model_empty():
+    asyncio.run(_watchdog_retries_identify_when_model_empty())
+
+
 async def _psi_watchdog_resubscribes_after_brief_quiet(caplog):
     replies = {**_identify(), "PSI,500": [b"PSI,OK\r"], "PSI,0": [b"PSI,OK\r"]}
     server, port, proto = await _serve(replies)

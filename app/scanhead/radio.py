@@ -67,6 +67,7 @@ class Radio:
         self._last_rx = 0.0
         self._psi_sent_at = 0.0
         self._psi_retry_at = 0.0
+        self._identify_retry_at = 0.0
         self._psi_backoff = 3.0
         self._need_drain = False
         self._watchdog: asyncio.Task | None = None
@@ -354,6 +355,13 @@ class Radio:
             return False
         return True
 
+    def _should_retry_identify(self, now: float | None = None) -> bool:
+        """True when boot MDL/VER never stuck and it is time to try again."""
+        if self.model:
+            return False
+        now = time.monotonic() if now is None else now
+        return now >= self._identify_retry_at
+
     async def identify(self) -> dict:
         mdl = await self.command("MDL")
         ver = await self.command("VER")
@@ -396,6 +404,14 @@ class Radio:
             if self._transport is None:
                 return
             self._debug_conn("watchdog")
+            if self._should_retry_identify():
+                now = time.monotonic()
+                self._identify_retry_at = now + _PSI_RETRY_S
+                try:
+                    await self.identify()
+                    log.info("identified %s (%s) after retry", self.model, self.version)
+                except Exception:
+                    log.warning("identify retry failed", exc_info=True)
             if not self._should_renew_psi():
                 continue
             now = time.monotonic()
