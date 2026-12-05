@@ -428,6 +428,43 @@ def test_psi_renews_like_0_0_6_after_brief_quiet():
     assert radio._should_renew_psi(now) is True
 
 
+def test_psi_fail_backs_off_instead_of_hammering():
+    """After a reclaim timeout, wait ~60s+ — do not retry every 3s (wedges UDP)."""
+    radio = Radio("127.0.0.1", 9)
+    now = 1000.0
+    radio._last_psi = now - 10
+    radio._psi_retry_at = 0
+    radio._psi_backoff = 3.0
+    radio._note_psi_resubscribe_failed(RadioError("timeout waiting for PSI"), now=now)
+    assert radio._psi_backoff >= 60.0
+    assert radio._psi_retry_at >= now + 60.0
+    assert radio._should_renew_psi(now + 3.0) is False
+    assert radio._should_renew_psi(now + 59.0) is False
+    assert radio._should_renew_psi(radio._psi_retry_at) is True
+
+
+def test_psi_success_resets_fail_backoff():
+    radio = Radio("127.0.0.1", 9)
+    now = 1000.0
+    radio._note_psi_resubscribe_failed(RadioError("timeout waiting for PSI"), now=now)
+    assert radio._psi_backoff >= 60.0
+    radio._note_psi_resubscribe_ok(now=now + 120)
+    assert radio._psi_backoff == 3.0
+    assert radio._psi_retry_at == now + 120 + 3.0
+
+
+def test_psi_fail_backoff_grows_but_caps():
+    radio = Radio("127.0.0.1", 9)
+    now = 1000.0
+    radio._note_psi_resubscribe_failed(RadioError("timeout"), now=now)
+    first = radio._psi_backoff
+    radio._note_psi_resubscribe_failed(RadioError("timeout"), now=now + first)
+    assert radio._psi_backoff == first * 2
+    for _ in range(10):
+        radio._note_psi_resubscribe_failed(RadioError("timeout"), now=now)
+    assert radio._psi_backoff == 300.0
+
+
 def test_should_retry_identify_when_model_empty():
     radio = Radio("127.0.0.1", 9)
     now = 1000.0

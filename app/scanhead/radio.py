@@ -16,9 +16,13 @@ log = logging.getLogger("scanhead.radio")
 
 StatusHandler = Callable[[dict], None]
 
-# 0.0.6 behavior: top up PSI when quiet this long; retry interval below.
+# Healthy top-up (0.0.6/0.0.7): Uniden idles PSI every few minutes; re-subscribe promptly.
 _PSI_RENEW_AFTER_S = 2.0
 _PSI_RETRY_S = 3.0
+# After a reclaim timeout, back off hard. Hammering every 3s wedges UDP until power cycle.
+# Keep trying slowly so a scanner-only reboot can heal without restarting ScanHead.
+_PSI_FAIL_BACKOFF_S = 60.0
+_PSI_FAIL_BACKOFF_MAX_S = 300.0
 
 class RadioError(Exception):
     def __init__(self, message: str, fields: list[str] | None = None):
@@ -276,6 +280,8 @@ class Radio:
             protocol.attach_target(status)
             self._last_psi = time.monotonic()
             self._clear_error()
+            # Spontaneous frames mean UDP is alive again (e.g. after scanner reboot).
+            self._psi_backoff = _PSI_RETRY_S
             self._broadcast(status)
         except Exception:
             log.exception("PSI parse failed")
@@ -345,7 +351,7 @@ class Radio:
         """True when PSI has been quiet long enough to top up the subscribe.
 
         Matches 0.0.6: brief quiet → renew. Keeps the live display alive when
-        the Uniden stops pushing frames. Does not permanently give up on failure.
+        the Uniden stops pushing frames. Failures park via ``_psi_retry_at``.
         """
         now = time.monotonic() if now is None else now
         if now < self._psi_retry_at:
@@ -354,6 +360,25 @@ class Radio:
         if age is not None and age < _PSI_RENEW_AFTER_S:
             return False
         return True
+
+    def _note_psi_resubscribe_ok(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        self._psi_backoff = _PSI_RETRY_S
+        self._psi_retry_at = now + _PSI_RETRY_S
+
+    def _note_psi_resubscribe_failed(self, exc: BaseException, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        if self._psi_backoff < _PSI_FAIL_BACKOFF_S:
+            self._psi_backoff = _PSI_FAIL_BACKOFF_S
+        else:
+            self._psi_backoff = min(self._psi_backoff * 2, _PSI_FAIL_BACKOFF_MAX_S)
+        self._psi_retry_at = now + self._psi_backoff
+        self._identify_retry_at = max(self._identify_retry_at, self._psi_retry_at)
+        log.warning(
+            "PSI re-subscribe failed: %s; next try in %.0fs",
+            exc,
+            self._psi_backoff,
+        )
 
     def _should_retry_identify(self, now: float | None = None) -> bool:
         """True when boot MDL/VER never stuck and it is time to try again."""
@@ -398,7 +423,7 @@ class Radio:
             self._watchdog = loop.create_task(self._psi_watchdog(), name="psi-watchdog")
 
     async def _psi_watchdog(self) -> None:
-        """Uniden sends PSI only to the last UDP client. Reclaim if it goes quiet."""
+        """Top up PSI after brief quiet; back off hard after timeouts."""
         while True:
             await asyncio.sleep(1.0)
             if self._transport is None:
@@ -406,16 +431,16 @@ class Radio:
             self._debug_conn("watchdog")
             if self._should_retry_identify():
                 now = time.monotonic()
-                self._identify_retry_at = now + _PSI_RETRY_S
                 try:
                     await self.identify()
+                    self._identify_retry_at = now + _PSI_RETRY_S
                     log.info("identified %s (%s) after retry", self.model, self.version)
-                except Exception:
-                    log.warning("identify retry failed", exc_info=True)
+                except Exception as exc:
+                    delay = max(self._psi_backoff, _PSI_FAIL_BACKOFF_S)
+                    self._identify_retry_at = now + delay
+                    log.warning("identify retry failed: %s; next try in %.0fs", exc, delay)
             if not self._should_renew_psi():
                 continue
-            now = time.monotonic()
-            self._psi_retry_at = now + _PSI_RETRY_S
             age = self.psi_age_s()
             log.info(
                 "PSI stale (%s), re-subscribing",
@@ -426,9 +451,11 @@ class Radio:
                     f"PSI,{self.psi_interval_ms}",
                     expect_xml=False,
                     timeout=2.0,
+                    fail_fast=False,
                 )
-            except Exception:
-                log.warning("PSI re-subscribe failed", exc_info=True)
+                self._note_psi_resubscribe_ok()
+            except Exception as exc:
+                self._note_psi_resubscribe_failed(exc)
 
     async def snapshot(self, force: bool = False) -> dict:
         # Do not GSI on every idle poll. That is a second full XML dump and
