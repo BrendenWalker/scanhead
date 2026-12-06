@@ -16,8 +16,9 @@ log = logging.getLogger("scanhead.radio")
 
 StatusHandler = Callable[[dict], None]
 
-# Healthy top-up (0.0.6/0.0.7): Uniden idles PSI every few minutes; re-subscribe promptly.
-_PSI_RENEW_AFTER_S = 2.0
+# Healthy top-up: wait for a long quiet before poking. Brief 2s reclaim (0.0.6/0.0.7)
+# kept the display alive but eventually wedged UDP; 90s cuts how often we poke.
+_PSI_RENEW_AFTER_S = 90.0
 _PSI_RETRY_S = 3.0
 # After a reclaim timeout, back off hard. Hammering every 3s wedges UDP until power cycle.
 # Keep trying slowly so a scanner-only reboot can heal without restarting ScanHead.
@@ -350,8 +351,8 @@ class Radio:
     def _should_renew_psi(self, now: float | None = None) -> bool:
         """True when PSI has been quiet long enough to top up the subscribe.
 
-        Matches 0.0.6: brief quiet → renew. Keeps the live display alive when
-        the Uniden stops pushing frames. Failures park via ``_psi_retry_at``.
+        Long quiet only — brief Uniden idle must not trigger a poke. Failures
+        park via ``_psi_retry_at`` (see ``_note_psi_resubscribe_failed``).
         """
         now = time.monotonic() if now is None else now
         if now < self._psi_retry_at:
